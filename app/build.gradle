@@ -1,0 +1,41 @@
+plugins {
+    id 'com.android.application'
+}
+
+// The project may live under a very long path on Windows. Point the build
+// output at a short directory with LDACLOCK_BUILD_DIR to stay under MAX_PATH.
+def shortBuildDir = System.getenv('LDACLOCK_BUILD_DIR')
+if (shortBuildDir) {
+    layout.buildDirectory = file(shortBuildDir)
+}
+
+android {
+    namespace 'app.ldaclock'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'app.ldaclock'
+        minSdk 33
+        targetSdk 36
+        versionCode 1
+        versionName '1.0'
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            // Personal-use build: signed with the local debug keystore.
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+    }
+}
