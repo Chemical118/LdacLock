@@ -4,6 +4,7 @@ import android.bluetooth.BluetoothA2dp;
 import android.bluetooth.BluetoothCodecConfig;
 import android.bluetooth.BluetoothCodecStatus;
 import android.bluetooth.BluetoothDevice;
+import android.media.AudioManager;
 import android.os.SystemClock;
 
 import java.lang.reflect.InvocationTargetException;
@@ -37,9 +38,10 @@ final class Codec {
     private static final long DETOUR_TIMEOUT_MS = 15000;
     /** How long the switch back to LDAC may take before "not on LDAC" is believed again. */
     private static final long RETURN_SETTLE_MS = 3000;
+    private static final long QUIET_BEFORE_SWITCH_MS = 2000;
 
     enum Outcome {
-        APPLIED, ALREADY, DETOUR, WAITING, RATE_STUCK, NOT_LDAC, NOT_READY, NO_PERMISSION, GAVE_UP, ERROR
+        APPLIED, ALREADY, DETOUR, WAITING, PLAYING, RATE_STUCK, NOT_LDAC, NOT_READY, NO_PERMISSION, GAVE_UP, ERROR
     }
 
     static final class Result {
@@ -61,6 +63,8 @@ final class Codec {
                     return "샘플링 변경을 위해 " + detail + "로 잠깐 전환";
                 case WAITING:
                     return "변경 반영 대기 중";
+                case PLAYING:
+                    return "음악 재생이 멈추면 샘플링 변경";
                 case RATE_STUCK:
                     return "샘플링은 기기가 바꿔 주지 않음 (현재 " + detail + ")";
                 case NOT_LDAC:
@@ -85,6 +89,7 @@ final class Codec {
         boolean detouring;
         long detourAt;
         long returnUntil;
+        long quietSince = -1;
     }
 
     private static final Map<String, Session> SESSIONS = new HashMap<>();
@@ -109,13 +114,20 @@ final class Codec {
     /** Call when the user asks to apply again: allow a fresh round of attempts. */
     static void rearm(String address) {
         Session s = session(address);
+        if (s.detouring) {
+            return;
+        }
         s.applies = 0;
         s.detourUsed = false;
         s.detouring = false;
         s.returnUntil = 0;
     }
 
-    /** True between asking to leave LDAC and seeing the other codec become active. */
+    static void playbackStarted(String address) {
+        session(address).quietSince = -1;
+    }
+
+    /** True until the requested switch back to LDAC is observed or times out. */
     static boolean isDetouring(String address) {
         return session(address).detouring;
     }
@@ -139,7 +151,8 @@ final class Codec {
      * (or is mid-detour because of an earlier step). Values the device does not offer
      * are left as they are. Call again when the codec configuration changes.
      */
-    static Result apply(BluetoothA2dp a2dp, BluetoothDevice device, Prefs prefs) {
+    static Result apply(BluetoothA2dp a2dp, BluetoothDevice device, Prefs prefs,
+            AudioManager audioManager) {
         Session s = session(device.getAddress());
         long now = SystemClock.elapsedRealtime();
         try {
@@ -153,13 +166,16 @@ final class Codec {
             boolean detourLive = s.detouring && now - s.detourAt < DETOUR_TIMEOUT_MS;
 
             if (current.getCodecType() != BluetoothCodecConfig.SOURCE_CODEC_TYPE_LDAC) {
-                if (now < s.returnUntil) {
+                if (detourLive && now < s.returnUntil) {
                     // The switch back to LDAC was requested and has not landed yet.
                     return new Result(Outcome.WAITING, "");
                 }
-                if (!detourLive || ldac == null) {
+                if (!detourLive || s.applies >= MAX_APPLIES) {
                     s.detouring = false;
                     return new Result(Outcome.NOT_LDAC, describe(current, 0));
+                }
+                if (ldac == null) {
+                    return new Result(Outcome.WAITING, "");
                 }
                 // Second half of the detour: back to LDAC, this time with the wanted rate.
                 BluetoothCodecConfig target = ldacConfig(
@@ -169,17 +185,17 @@ final class Codec {
                                 BluetoothCodecConfig.CHANNEL_MODE_NONE),
                         quality);
                 setPreference(a2dp, device, target);
-                s.detouring = false;
                 s.returnUntil = now + RETURN_SETTLE_MS;
                 s.applies++;
                 s.lastQuality = quality;
                 return new Result(Outcome.APPLIED, describe(target, 0));
             }
 
-            if (detourLive) {
+            if (detourLive && s.returnUntil == 0) {
                 return new Result(Outcome.WAITING, "");
             }
             s.detouring = false;
+            s.returnUntil = 0;
 
             int capRate = ldac == null ? 0 : ldac.getSampleRate();
             int rate = pick(prefs.sampleRate(), capRate, current.getSampleRate());
@@ -207,7 +223,17 @@ final class Codec {
             }
 
             if (rateDiffers) {
-                s.detourUsed = true;
+                // Music can already be playing on the phone before A2DP reports it.
+                if (a2dp.isA2dpPlaying(device) || audioManager.isMusicActive()) {
+                    s.quietSince = -1;
+                    return new Result(Outcome.PLAYING, "");
+                }
+                if (s.quietSince < 0) {
+                    s.quietSince = now;
+                }
+                if (now - s.quietSince < QUIET_BEFORE_SWITCH_MS) {
+                    return new Result(Outcome.WAITING, "");
+                }
                 int other = detourCodec(status);
                 if (other >= 0) {
                     // First half of the detour; the way back sets every value at once.
@@ -215,6 +241,7 @@ final class Codec {
                             .setCodecType(other)
                             .setCodecPriority(BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST)
                             .build());
+                    s.detourUsed = true;
                     s.detouring = true;
                     s.detourAt = now;
                     s.applies++;
@@ -225,6 +252,7 @@ final class Codec {
 
             BluetoothCodecConfig target = ldacConfig(rate, bits, channel, quality);
             setPreference(a2dp, device, target);
+            s.detourUsed |= rateDiffers;
             s.applies++;
             s.lastQuality = quality;
             return new Result(Outcome.APPLIED, describe(target, 0));

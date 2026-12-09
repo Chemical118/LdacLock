@@ -14,6 +14,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
+import android.media.AudioManager;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -57,6 +58,7 @@ public class LockService extends Service {
     private final Runnable stopRunnable = this::stopSelf;
 
     private Prefs prefs;
+    private AudioManager audioManager;
     private BluetoothAdapter adapter;
     private BluetoothA2dp a2dp;
     private boolean receiverRegistered;
@@ -76,10 +78,17 @@ public class LockService extends Service {
         }
     };
 
-    private final BroadcastReceiver codecReceiver = new BroadcastReceiver() {
+    private final BroadcastReceiver a2dpReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
             BluetoothDevice device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class);
+            if (BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED.equals(intent.getAction())
+                    && intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) == BluetoothA2dp.STATE_PLAYING) {
+                if (device != null && applies.containsKey(device.getAddress())) {
+                    Codec.playbackStarted(device.getAddress());
+                }
+                return;
+            }
             for (String address : new ArrayList<>(applies.keySet())) {
                 if (device == null || address.equals(device.getAddress())) {
                     // Mid-detour the device is off LDAC, so finish the way back quickly.
@@ -95,6 +104,7 @@ public class LockService extends Service {
         super.onCreate();
         running = true;
         prefs = new Prefs(this);
+        audioManager = getSystemService(AudioManager.class);
         BluetoothManager manager = getSystemService(BluetoothManager.class);
         adapter = manager == null ? null : manager.getAdapter();
 
@@ -102,8 +112,9 @@ public class LockService extends Service {
         nm.createNotificationChannel(new NotificationChannel(
                 CHANNEL, getString(R.string.channel_name), NotificationManager.IMPORTANCE_LOW));
 
-        registerReceiver(codecReceiver, new IntentFilter(ACTION_CODEC_CONFIG_CHANGED),
-                Context.RECEIVER_EXPORTED);
+        IntentFilter filter = new IntentFilter(ACTION_CODEC_CONFIG_CHANGED);
+        filter.addAction(BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED);
+        registerReceiver(a2dpReceiver, filter, Context.RECEIVER_EXPORTED);
         receiverRegistered = true;
 
         if (adapter != null) {
@@ -181,10 +192,13 @@ public class LockService extends Service {
             return;
         }
 
-        Codec.Result result = Codec.apply(a2dp, device, prefs);
-        if (result.outcome == Codec.Outcome.WAITING) {
+        Codec.Result result = Codec.apply(a2dp, device, prefs, audioManager);
+        if (result.outcome == Codec.Outcome.WAITING || result.outcome == Codec.Outcome.DETOUR
+                || (result.outcome == Codec.Outcome.APPLIED && Codec.isDetouring(address))) {
             handler.postDelayed(() -> attempt(address), WAITING_RETRY_MS);
-            return;
+            if (result.outcome == Codec.Outcome.WAITING) {
+                return;
+            }
         }
         String message = result.message();
         if (!message.equals(lastLogged.get(address))) {
@@ -198,7 +212,7 @@ public class LockService extends Service {
         running = false;
         handler.removeCallbacksAndMessages(null);
         if (receiverRegistered) {
-            unregisterReceiver(codecReceiver);
+            unregisterReceiver(a2dpReceiver);
         }
         if (adapter != null && a2dp != null) {
             adapter.closeProfileProxy(BluetoothProfile.A2DP, a2dp);
