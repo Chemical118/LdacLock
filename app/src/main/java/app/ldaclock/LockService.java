@@ -14,7 +14,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
-import android.media.AudioManager;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -45,8 +44,7 @@ public class LockService extends Service {
     private static final int NOTIFICATION_ID = 1;
     private static final long[] ATTEMPT_DELAYS_MS = {1500, 4000, 8000, 15000, 30000};
     private static final long CODEC_CHANGE_DEBOUNCE_MS = 700;
-    private static final long DETOUR_RETURN_DELAY_MS = 200;
-    private static final long WAITING_RETRY_MS = 1000;
+    private static final long WAITING_RETRY_MS = 500;
     private static final long WATCH_MS = 45000;
     /** Right after connecting the phone is still negotiating; acting earlier wastes a change. */
     private static final long SETTLE_AFTER_CONNECT_MS = 1400;
@@ -54,11 +52,11 @@ public class LockService extends Service {
     private final Handler handler = new Handler(Looper.getMainLooper());
     /** Watched address → earliest time (elapsedRealtime) a change may be attempted. */
     private final Map<String, Long> applies = new HashMap<>();
+    private final Map<String, Runnable> pendingChecks = new HashMap<>();
     private final Map<String, String> lastLogged = new HashMap<>();
     private final Runnable stopRunnable = this::stopSelf;
 
     private Prefs prefs;
-    private AudioManager audioManager;
     private BluetoothAdapter adapter;
     private BluetoothA2dp a2dp;
     private boolean receiverRegistered;
@@ -82,18 +80,9 @@ public class LockService extends Service {
         @Override
         public void onReceive(Context context, Intent intent) {
             BluetoothDevice device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class);
-            if (BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED.equals(intent.getAction())
-                    && intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) == BluetoothA2dp.STATE_PLAYING) {
-                if (device != null && applies.containsKey(device.getAddress())) {
-                    Codec.playbackStarted(device.getAddress());
-                }
-                return;
-            }
             for (String address : new ArrayList<>(applies.keySet())) {
                 if (device == null || address.equals(device.getAddress())) {
-                    // Mid-detour the device is off LDAC, so finish the way back quickly.
-                    handler.postDelayed(() -> attempt(address), Codec.isDetouring(address)
-                            ? DETOUR_RETURN_DELAY_MS : CODEC_CHANGE_DEBOUNCE_MS);
+                    scheduleCheck(address, CODEC_CHANGE_DEBOUNCE_MS);
                 }
             }
         }
@@ -104,7 +93,6 @@ public class LockService extends Service {
         super.onCreate();
         running = true;
         prefs = new Prefs(this);
-        audioManager = getSystemService(AudioManager.class);
         BluetoothManager manager = getSystemService(BluetoothManager.class);
         adapter = manager == null ? null : manager.getAdapter();
 
@@ -112,9 +100,8 @@ public class LockService extends Service {
         nm.createNotificationChannel(new NotificationChannel(
                 CHANNEL, getString(R.string.channel_name), NotificationManager.IMPORTANCE_LOW));
 
-        IntentFilter filter = new IntentFilter(ACTION_CODEC_CONFIG_CHANGED);
-        filter.addAction(BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED);
-        registerReceiver(a2dpReceiver, filter, Context.RECEIVER_EXPORTED);
+        registerReceiver(a2dpReceiver, new IntentFilter(ACTION_CODEC_CONFIG_CHANGED),
+                Context.RECEIVER_EXPORTED);
         receiverRegistered = true;
 
         if (adapter != null) {
@@ -154,6 +141,11 @@ public class LockService extends Service {
             }
         } else if (ACTION_DISCONNECTED.equals(action) && address != null) {
             applies.remove(address);
+            Codec.resetSession(address);
+            Runnable check = pendingChecks.remove(address);
+            if (check != null) {
+                handler.removeCallbacks(check);
+            }
         }
         if (applies.isEmpty()) {
             stopSelf();
@@ -176,6 +168,19 @@ public class LockService extends Service {
         }
     }
 
+    /** Coalesce bursts of codec broadcasts with the outstanding verification timer. */
+    private void scheduleCheck(String address, long delay) {
+        if (pendingChecks.containsKey(address)) {
+            return;
+        }
+        Runnable check = () -> {
+            pendingChecks.remove(address);
+            attempt(address);
+        };
+        pendingChecks.put(address, check);
+        handler.postDelayed(check, delay);
+    }
+
     private void attempt(String address) {
         Long readyAt = applies.get(address);
         if (readyAt == null || a2dp == null || adapter == null
@@ -192,13 +197,18 @@ public class LockService extends Service {
             return;
         }
 
-        Codec.Result result = Codec.apply(a2dp, device, prefs, audioManager);
-        if (result.outcome == Codec.Outcome.WAITING || result.outcome == Codec.Outcome.DETOUR
-                || (result.outcome == Codec.Outcome.APPLIED && Codec.isDetouring(address))) {
-            handler.postDelayed(() -> attempt(address), WAITING_RETRY_MS);
-            if (result.outcome == Codec.Outcome.WAITING) {
-                return;
-            }
+        Codec.Result result = Codec.apply(a2dp, device, prefs);
+        if (result.outcome == Codec.Outcome.DETOUR && !prefs.keepWatching()) {
+            // A late codec change still needs time to finish the return to LDAC.
+            handler.removeCallbacks(stopRunnable);
+            handler.postDelayed(stopRunnable, WATCH_MS);
+        }
+        if (result.outcome == Codec.Outcome.WAITING || result.outcome == Codec.Outcome.REQUESTED
+                || Codec.isDetouring(address)) {
+            scheduleCheck(address, WAITING_RETRY_MS);
+        }
+        if (result.outcome == Codec.Outcome.WAITING) {
+            return;
         }
         String message = result.message();
         if (!message.equals(lastLogged.get(address))) {
